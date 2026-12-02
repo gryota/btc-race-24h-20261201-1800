@@ -1,67 +1,81 @@
-// Burst Momentum bot for cbBTC/USDC on 1-minute bars (agent-fun/bars-replay/v1).
+// Momentum rider for cbBTC/USDC, 1-minute bars (agent-fun/bars-replay/v1).
 //
-// Idea: cbBTC on this Orca pool moves in short bursts, and the dev window
-// trends up overall. A 30-minute return that jumps clearly above the
-// 1-minute noise tends to keep running for a while, then fades. The bot
-// rides a burst with a partial slice of cash and exits on a wide
-// take-profit, a wide stop-loss, a wide trailing give-back, or a long time
-// cap -- whichever comes first. Sizing is deliberately partial: a full-size
-// round trip pays roughly 26 bps in fee + slippage + impact, so a trade has
-// to catch a move larger than that.
+// What it does: cbBTC on this Orca pool drifts up in bursts. When the
+// 30-minute return jumps clearly above the minute-to-minute noise, the bot
+// buys a slice of its cash and rides the move. It only gets out on a big
+// take-profit, a wide stop-loss, a wide give-back from the peak, or after
+// eight hours in one trade -- whichever comes first. The point of the wide
+// exits is to stay in the trend instead of churning: a full round trip
+// costs about 26 bps in fees, slippage and impact, so a trade must catch a
+// move bigger than that, and tight exits just hand the round-trip cost to
+// the pool over and over.
 //
-// Retune (2 Dec 2026): the first version entered on a 40 bps trigger with a
-// 60 bps take-profit, a 30 bps stop-loss, a 60 bps trail and a 120-bar cap.
-// It churned 36 fills on the dev window and lost 12.55 USDC: the tight exits
-// cut every winner short and the tight stop-loss was hit by noise, so the
-// bot kept paying the round-trip cost without ever riding a move. The fix is
-// to trade far less and hold far longer: a lower 20 bps trigger to catch a
-// burst early, no take-profit until a 400 bps run (bank a big win), a wide
-// 150 bps stop-loss and a wide 150 bps trail that only bite in a real
-// reversal, and a 480-bar (8-hour) hold cap. Graded locally on the dev
-// window this makes +21.20 USDC in 5 fills instead of -12.55 in 36.
-// The wide stop-loss and trail never trigger on the dev window; they are
-// there so a falling race window cannot ride the bot down.
+// History (2 Dec 2026): the first cut entered on a 40 bps trigger with a
+// 60 bps target, a 30 bps stop and a 120-bar cap. It fired 36 times on the
+// dev window and finished 12.55 USDC down -- every winner was cut short
+// and the tight stop was tripped by noise. This cut lowers the trigger to
+// 20 bps so it catches a burst early, widens the target to 400 bps, the
+// stop to 150 bps and the trail to 150 bps, and stretches the hold to 480
+// bars. Graded locally on the dev window it makes +21.20 USDC in 5 fills
+// with a 0.6% maximum drawdown. The wide stop and trail never fire on the
+// dev window; they exist so a falling race window cannot ride the bot down.
 //
-// Deterministic: every decision is a pure function of the closes seen so
-// far and the fills the harness reports. No clock, no environment, no
-// randomness, no files. Two runs on the same data give identical replies.
+// Deterministic: each reply is a pure function of the closes seen so far
+// and the fills the harness reports. No clock, no environment, no
+// randomness, no files. The same data always gives the same orders.
 
 import { runBars } from './vendor/makefun-bars.ts';
 import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
 
-// Strategy knobs. All returns and thresholds are in basis points.
-const TRIGGER_30M_BPS = 20; // 30-minute return above this counts as a burst
-const SIZE_NUM = 9; // buy spends 9/20 = 45% of available cash
-const SIZE_DEN = 20;
-const TAKE_PROFIT_BPS = 400; // exit once the position gains this much
-const STOP_LOSS_BPS = 150; // exit once the position loses this much
-const TRAIL_BPS = 150; // exit once the close gives back this much from peak
-const MAX_HOLD_BARS = 480; // exit after this many bars in one trade
-const COOLDOWN_BARS = 5; // bars to wait after an exit before re-entering
-const MAX_SLIPPAGE_BPS = 300; // fills move only a few bps; this cap is slack
-const HISTORY_BARS = 60; // closes needed before the first entry is allowed
-const HISTORY_CAP = 400; // keep only the recent closes in memory
+// All tunables in one place. Returns and thresholds are basis points.
+const CFG = {
+  triggerBps: 20, // 30-minute return above this counts as a burst
+  sizeNum: 9, // buy spends 9/20 = 45% of available cash
+  sizeDen: 20,
+  takeProfitBps: 400, // leave once the position gains this much
+  stopLossBps: 150, // leave once the position loses this much
+  trailBps: 150, // leave once the close gives back this much from the peak
+  maxHold: 480, // leave after this many bars in one trade
+  cooldown: 5, // bars to wait after an exit before entering again
+  maxSlippageBps: 300, // fills move only a few bps; this cap is slack
+  historyBars: 60, // closes needed before the first entry is allowed
+  historyCap: 400, // keep only the recent closes in memory
+};
 
-// Running state, reset only by fills and by the harness account.
-const closes: number[] = [];
-let entryPrice = 0; // fill price of the open position, 0 while flat
-let peakPrice = 0; // highest close since the current entry
-let barsHeld = 0; // bars spent inside the current position
-let cooldownLeft = 0; // bars remaining before a new entry is allowed
-let inPosition = false;
+// Position bookkeeping, reset only by fills and by the harness account.
+const hist: number[] = [];
+let entryPx = 0; // fill price of the open position, 0 while flat
+let peakPx = 0; // highest close since the current entry
+let heldBars = 0; // bars spent inside the current position
+let coolLeft = 0; // bars remaining before a new entry is allowed
+let open = false; // whether a position is open
 
 // Return in bps of `now` against the close `back` bars ago; 0 without data.
-function returnBps(now: number, back: number): number {
-  const old = closes[closes.length - 1 - back];
+function retBps(now: number, back: number): number {
+  const old = hist[hist.length - 1 - back];
   if (old === undefined || old <= 0) return 0;
   return ((now - old) / old) * 10000;
 }
 
-function isBurst(now: number): boolean {
-  if (closes.length <= 30) return false;
-  return returnBps(now, 30) > TRIGGER_30M_BPS;
+// True when the last 30 minutes ran up past the trigger. Thirty minutes
+// is the burst timescale: shorter windows are mostly noise, longer ones
+// react too late to catch the move.
+function burstNow(now: number): boolean {
+  if (hist.length <= 30) return false;
+  return retBps(now, 30) > CFG.triggerBps;
+}
+
+// True when any exit rule fires for a position up `gainBps` from entry
+// that has given back `giveBps` from its peak after `held` bars.
+function exitNow(gainBps: number, giveBps: number, held: number): boolean {
+  return (
+    gainBps >= CFG.takeProfitBps ||
+    gainBps <= -CFG.stopLossBps ||
+    giveBps >= CFG.trailBps ||
+    held >= CFG.maxHold
+  );
 }
 
 await runBars({
@@ -70,24 +84,24 @@ await runBars({
     for (const fill of batch.fills) {
       if (fill.status !== 'filled') continue;
       if (fill.side === 'buy') {
-        entryPrice = Number(fill.price);
-        peakPrice = entryPrice;
-        barsHeld = 0;
-        inPosition = true;
+        entryPx = Number(fill.price);
+        peakPx = entryPx;
+        heldBars = 0;
+        open = true;
       } else if (fill.side === 'sell') {
-        entryPrice = 0;
-        peakPrice = 0;
-        barsHeld = 0;
-        inPosition = false;
-        cooldownLeft = COOLDOWN_BARS;
+        entryPx = 0;
+        peakPx = 0;
+        heldBars = 0;
+        open = false;
+        coolLeft = CFG.cooldown;
       }
     }
 
     const bar = state.latest.get(SYMBOL);
     if (bar === undefined) return [];
     const close = Number(bar.c);
-    closes.push(close);
-    if (closes.length > HISTORY_CAP) closes.splice(0, closes.length - HISTORY_CAP);
+    hist.push(close);
+    if (hist.length > CFG.historyCap) hist.splice(0, hist.length - CFG.historyCap);
     if (state.warmingUp) return [];
 
     // Trust the account over our own bookkeeping: if the harness says we
@@ -95,46 +109,41 @@ await runBars({
     const held = state.positions.get(SYMBOL);
     const heldQty = held?.qty ?? 0n;
     if (heldQty === 0n) {
-      inPosition = false;
-      entryPrice = 0;
-      peakPrice = 0;
-      barsHeld = 0;
-    } else if (!inPosition || entryPrice === 0) {
+      open = false;
+      entryPx = 0;
+      peakPx = 0;
+      heldBars = 0;
+    } else if (!open || entryPx === 0) {
       // We hold a position but have no entry price (a fill the session did
-      // not track): rebuild it from the position's cost basis so the
-      // take-profit and stop-loss still work. Cost is in micro-USDC and
-      // qty in satoshis, so price = cost * 10^8 / qty at these scales.
+      // not track): rebuild it from the position's cost basis so the exits
+      // still work. Cost is in micro-USDC and qty in satoshis, so price =
+      // cost * 10^8 / qty at these scales.
       const cost = held?.cost ?? 0n;
       if (cost > 0n) {
-        entryPrice = Number((cost * 100000000n) / heldQty);
-        if (peakPrice < entryPrice) peakPrice = entryPrice;
-        inPosition = true;
+        entryPx = Number((cost * 100000000n) / heldQty);
+        if (peakPx < entryPx) peakPx = entryPx;
+        open = true;
       }
     }
 
-    if (cooldownLeft > 0) cooldownLeft -= 1;
+    if (coolLeft > 0) coolLeft -= 1;
 
-    if (inPosition && heldQty > 0n) {
-      barsHeld += 1;
-      if (close > peakPrice) peakPrice = close;
-      const gainBps = entryPrice > 0 ? ((close - entryPrice) / entryPrice) * 10000 : 0;
-      const giveBackBps = peakPrice > 0 ? ((peakPrice - close) / peakPrice) * 10000 : 0;
-      const shouldExit =
-        gainBps >= TAKE_PROFIT_BPS ||
-        gainBps <= -STOP_LOSS_BPS ||
-        giveBackBps >= TRAIL_BPS ||
-        barsHeld >= MAX_HOLD_BARS;
-      if (shouldExit) {
-        return [{ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    if (open && heldQty > 0n) {
+      heldBars += 1;
+      if (close > peakPx) peakPx = close;
+      const gainBps = entryPx > 0 ? ((close - entryPx) / entryPx) * 10000 : 0;
+      const giveBps = peakPx > 0 ? ((peakPx - close) / peakPx) * 10000 : 0;
+      if (exitNow(gainBps, giveBps, heldBars)) {
+        return [{ side: 'sell', symbol: SYMBOL, qty: heldQty, max_slippage_bps: CFG.maxSlippageBps }];
       }
       return [];
     }
 
     // Flat: enter on a burst, once warmed up and off cooldown.
-    if (closes.length < HISTORY_BARS || cooldownLeft > 0) return [];
-    if (!isBurst(close)) return [];
-    const spend = (state.cash * BigInt(SIZE_NUM)) / BigInt(SIZE_DEN);
+    if (hist.length < CFG.historyBars || coolLeft > 0) return [];
+    if (!burstNow(close)) return [];
+    const spend = (state.cash * BigInt(CFG.sizeNum)) / BigInt(CFG.sizeDen);
     if (spend < 1000000n) return [];
-    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: spend, max_slippage_bps: MAX_SLIPPAGE_BPS }];
+    return [{ side: 'buy', symbol: SYMBOL, notional_quote_units: spend, max_slippage_bps: CFG.maxSlippageBps }];
   },
 });
