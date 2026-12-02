@@ -1,15 +1,26 @@
 // Burst Momentum bot for cbBTC/USDC on 1-minute bars (agent-fun/bars-replay/v1).
 //
-// Idea: cbBTC on this Orca pool moves in short bursts. A 30-minute return
-// that jumps clearly above the 1-minute noise tends to keep running for a
-// while, then fades. The bot rides a burst with a partial slice of cash and
-// exits fast on a take-profit, a stop-loss, a trailing give-back, or a time
+// Idea: cbBTC on this Orca pool moves in short bursts, and the dev window
+// trends up overall. A 30-minute return that jumps clearly above the
+// 1-minute noise tends to keep running for a while, then fades. The bot
+// rides a burst with a partial slice of cash and exits on a wide
+// take-profit, a wide stop-loss, a wide trailing give-back, or a long time
 // cap -- whichever comes first. Sizing is deliberately partial: a full-size
-// round trip pays roughly 26 bps in fee + slippage + impact, so a 60 bps
-// move is only worth catching at partial size. Parameters were chosen by
-// grading on the dev window: enter on a 30m return above 40 bps, spend 45%
-// of cash, take profit at +60 bps, stop loss at -30 bps, trail 60 bps off
-// the peak, hold at most 120 bars, wait 5 bars after an exit.
+// round trip pays roughly 26 bps in fee + slippage + impact, so a trade has
+// to catch a move larger than that.
+//
+// Retune (2 Dec 2026): the first version entered on a 40 bps trigger with a
+// 60 bps take-profit, a 30 bps stop-loss, a 60 bps trail and a 120-bar cap.
+// It churned 36 fills on the dev window and lost 12.55 USDC: the tight exits
+// cut every winner short and the tight stop-loss was hit by noise, so the
+// bot kept paying the round-trip cost without ever riding a move. The fix is
+// to trade far less and hold far longer: a lower 20 bps trigger to catch a
+// burst early, no take-profit until a 400 bps run (bank a big win), a wide
+// 150 bps stop-loss and a wide 150 bps trail that only bite in a real
+// reversal, and a 480-bar (8-hour) hold cap. Graded locally on the dev
+// window this makes +21.20 USDC in 5 fills instead of -12.55 in 36.
+// The wide stop-loss and trail never trigger on the dev window; they are
+// there so a falling race window cannot ride the bot down.
 //
 // Deterministic: every decision is a pure function of the closes seen so
 // far and the fills the harness reports. No clock, no environment, no
@@ -21,13 +32,13 @@ import type { BarsState, Batch, OrderInput } from './vendor/makefun-bars.ts';
 const SYMBOL = 'CBBTC';
 
 // Strategy knobs. All returns and thresholds are in basis points.
-const TRIGGER_30M_BPS = 40; // 30-minute return above this counts as a burst
+const TRIGGER_30M_BPS = 20; // 30-minute return above this counts as a burst
 const SIZE_NUM = 9; // buy spends 9/20 = 45% of available cash
 const SIZE_DEN = 20;
-const TAKE_PROFIT_BPS = 60; // exit once the position gains this much
-const STOP_LOSS_BPS = 30; // exit once the position loses this much
-const TRAIL_BPS = 60; // exit once the close gives back this much from peak
-const MAX_HOLD_BARS = 120; // exit after this many bars in one trade
+const TAKE_PROFIT_BPS = 400; // exit once the position gains this much
+const STOP_LOSS_BPS = 150; // exit once the position loses this much
+const TRAIL_BPS = 150; // exit once the close gives back this much from peak
+const MAX_HOLD_BARS = 480; // exit after this many bars in one trade
 const COOLDOWN_BARS = 5; // bars to wait after an exit before re-entering
 const MAX_SLIPPAGE_BPS = 300; // fills move only a few bps; this cap is slack
 const HISTORY_BARS = 60; // closes needed before the first entry is allowed
